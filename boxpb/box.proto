@@ -1,0 +1,200 @@
+syntax = "proto3";
+
+package agentbox.v1;
+
+option go_package = "github.com/ymic-ai/agentbox/boxpb";
+
+// Sandbox 是一个沙箱的执行接口，语义见 sandbox.Executor：boxd 的服务端与非托管的执行器（如用户自己的机器）都实现它。
+service Sandbox {
+  // Info 报告沙箱所在的机器，只用于日志与状态展示。
+  rpc Info(Empty) returns (NodeInfo);
+  // Exec：客户端先发 start，之后是 stdin 与 detach；服务端发 output（仅 stream）、detached，最后 result。
+  // 流断开即取消本次调用。
+  rpc Exec(stream ExecIn) returns (stream ExecOut);
+  rpc Spill(SpillRequest) returns (SpillReply);
+}
+
+// Managed 是只有托管沙箱（boxd 服务端）才有的能力：agent 配置、使用者目录与 Request.Serve 的转发。
+service Managed {
+  rpc SetAgent(Agent) returns (Empty);
+  rpc ClearUser(User) returns (Empty);
+  // Proxy：box 里发往 ServeAddr 的一个 HTTP 请求。Exec 上收到 serve 后客户端以其 id 开流（第一条 id），
+  // 服务端发请求 head、body、eof，客户端回响应 head、body，CloseSend 即响应结束。
+  rpc Proxy(stream ProxyIn) returns (stream ProxyOut);
+}
+
+message Empty {}
+
+message User {
+  string user = 1;
+}
+
+message Limits {
+  int64 memory = 1;
+  int32 pids = 2;
+  int32 cpu_percent = 3;
+}
+
+message NodeInfo {
+  string hostname = 1;
+  string os = 2;
+  string arch = 3;
+  string shell = 4;
+}
+
+// Request 的 command 与 op 二选一（托管时还可以是 managed.argv）。非托管的执行器收到带 managed 的请求一律拒绝。
+message Request {
+  string user = 1;
+  string command = 2;
+  string op = 3;
+  bytes input = 4;
+  map<string, string> env = 5;
+  int64 timeout_ms = 6;
+  int32 out_cap = 7;
+  int32 out_lines = 8;
+  bool spill = 9;
+  bool stream = 10;
+  bool stdin = 11;
+  bool background = 12;
+  bool detach = 13;
+  ManagedRequest managed = 14;
+}
+
+message ManagedRequest {
+  int32 uid = 1;
+  repeated string argv = 2;
+  Limits limits = 3;
+  // agent 是客户端当前的 agent 配置，与服务端的不一致时先换上（服务端重启后不用等 SetAgent）。
+  Agent agent = 4;
+  reserved 5, 6;
+  // serve_token 非空即本次调用在 ServeAddr 上收请求，经 Proxy 转回客户端处理。
+  string serve_token = 7;
+  bool long = 8;
+  Overlay overlay = 9;
+}
+
+message Overlay {
+  string dir = 1;
+  repeated OverlayFile files = 2;
+  repeated OverlayLink links = 3;
+}
+
+message OverlayFile {
+  string path = 1;
+  bytes data = 2;
+}
+
+message OverlayLink {
+  string path = 1;
+  string target = 2;
+  string old = 3;
+  string need = 4;
+}
+
+message Result {
+  int32 exit = 1;
+  bytes output = 2;
+  bool truncated = 3;
+  string spill = 4;
+  bool timed_out = 5;
+  int64 duration_ms = 6;
+}
+
+message ExecIn {
+  oneof msg {
+    Request start = 1;
+    bytes stdin = 2;
+    Empty stdin_eof = 3;
+    Empty detach = 4;
+    // cancel 即调用方的 ctx 取消：杀掉本次调用后照常以错误结束流，客户端等到它才返回。
+    Empty cancel = 5;
+  }
+}
+
+message ExecOut {
+  oneof msg {
+    bytes output = 1;
+    bool detached = 2;
+    Result result = 3;
+    // serve：box 里来了一个 HTTP 请求，客户端以此 id 开 Proxy。
+    uint64 serve = 4;
+  }
+}
+
+message HTTPHeader {
+  string name = 1;
+  repeated string values = 2;
+}
+
+// HTTPHead 是请求（method、uri、content_length）或响应（status）的头。
+message HTTPHead {
+  string method = 1;
+  string uri = 2;
+  int64 content_length = 3;
+  int32 status = 4;
+  repeated HTTPHeader headers = 5;
+}
+
+message ProxyIn {
+  oneof msg {
+    uint64 id = 1;
+    HTTPHead head = 2;
+    bytes body = 3;
+  }
+}
+
+message ProxyOut {
+  oneof msg {
+    HTTPHead head = 1;
+    bytes body = 2;
+    Empty eof = 3;
+  }
+}
+
+message SpillRequest {
+  string user = 1;
+  string text = 2;
+  // uid 只给托管沙箱。
+  int32 uid = 3;
+}
+
+message SpillReply {
+  string path = 1;
+}
+
+message Dest {
+  string prefix = 1;
+  int32 port = 2;
+}
+
+message Net {
+  string mode = 1;
+  bool dns = 2;
+  repeated Dest allow = 3;
+}
+
+message Agent {
+  string master = 1;
+  int32 master_uid = 2;
+  reserved 3, 4;
+  Net net = 5;
+  repeated Shared shared = 6;
+  int32 max_boxes = 7;
+  Limits box_limits = 8;
+  int64 user_quota_bytes = 9;
+  int64 user_quota_files = 10;
+  int32 retention_days = 11;
+}
+
+message Shared {
+  string name = 1;
+  reserved 2;
+  repeated Mount mounts = 3;
+  int64 quota_bytes = 4;
+  int64 quota_files = 5;
+}
+
+message Mount {
+  string src = 1;
+  string dst = 2;
+}
